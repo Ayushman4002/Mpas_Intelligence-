@@ -1,21 +1,21 @@
-from fastapi import FastAPI
+
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from fastapi import Depends, HTTPException
-from sqlalchemy.orm import Session
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+import uuid
 
 from database import get_db, SessionLocal
 from models import User, Conversation, Message
-
 from graph import stream_chat
-import uuid
-from models import Conversation, User
-from pydantic import BaseModel
 
 
-app = FastAPI()
+app = FastAPI(title="GeoNexa API")
 
+
+# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -28,34 +28,58 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# Request models
 class ConversationRequest(BaseModel):
     user_id: int
     title: str = "New Chat"
 
+
 class ChatRequest(BaseModel):
     message: str
     conversation_id: str
+    latitude: float | None = None
+    longitude: float | None = None
 
 
+# Home
 @app.get("/")
 def home():
-    return {"message": "Place Discovery Chatbot API is running"}
+    return {"message": "GeoNexa API is running"}
 
 
-
+# Chat endpoint
 @app.post("/chat")
 def chat_endpoint(
     request: ChatRequest,
     db: Session = Depends(get_db)
 ):
+
     conversation = db.query(Conversation).filter(
         Conversation.id == request.conversation_id
     ).first()
 
     if not conversation:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found"
+        )
 
-    # Save user's message
+    # Validate coordinates
+    if (request.latitude is None) != (request.longitude is None):
+        raise HTTPException(
+            status_code=400,
+            detail="Both latitude and longitude must be provided"
+        )
+
+    if request.latitude is not None:
+        if not (-90 <= request.latitude <= 90):
+            raise HTTPException(status_code=400, detail="Invalid latitude")
+
+        if not (-180 <= request.longitude <= 180):
+            raise HTTPException(status_code=400, detail="Invalid longitude")
+
+    # Save user message
     user_message = Message(
         conversation_id=request.conversation_id,
         role="user",
@@ -66,27 +90,34 @@ def chat_endpoint(
     db.commit()
 
     def generate_response():
+
         full_response = ""
 
         try:
             for chunk in stream_chat(
                 request.message,
-                thread_id=request.conversation_id
+                thread_id=request.conversation_id,
+                latitude=request.latitude,
+                longitude=request.longitude
             ):
                 full_response += chunk
                 yield chunk
 
         finally:
             if full_response:
+
                 session = SessionLocal()
+
                 try:
                     assistant_message = Message(
                         conversation_id=request.conversation_id,
                         role="assistant",
                         content=full_response
                     )
+
                     session.add(assistant_message)
                     session.commit()
+
                 finally:
                     session.close()
 
@@ -96,6 +127,7 @@ def chat_endpoint(
     )
 
 
+# Create conversation
 @app.post("/conversations")
 def create_conversation(
     request: ConversationRequest,
@@ -125,8 +157,13 @@ def create_conversation(
         "conversation_id": conversation_id
     }
 
+
+# Get conversations
 @app.get("/conversations/{user_id}")
-def get_conversations(user_id: int, db: Session = Depends(get_db)):
+def get_conversations(
+    user_id: int,
+    db: Session = Depends(get_db)
+):
 
     conversations = db.query(Conversation).filter(
         Conversation.user_id == user_id
@@ -141,6 +178,8 @@ def get_conversations(user_id: int, db: Session = Depends(get_db)):
         for chat in conversations
     ]
 
+
+# Get messages
 @app.get("/conversations/{conversation_id}/messages")
 def get_messages(
     conversation_id: str,
@@ -152,7 +191,10 @@ def get_messages(
     ).first()
 
     if not conversation:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found"
+        )
 
     messages = db.query(Message).filter(
         Message.conversation_id == conversation_id
@@ -167,10 +209,19 @@ def get_messages(
         for message in messages
     ]
 
-@app.post("/register")
-def register_user(username: str, email: str, db: Session = Depends(get_db)):
 
-    new_user = User(username=username, email=email)
+# Register user
+@app.post("/register")
+def register_user(
+    username: str,
+    email: str,
+    db: Session = Depends(get_db)
+):
+
+    new_user = User(
+        username=username,
+        email=email
+    )
 
     db.add(new_user)
     db.commit()
